@@ -1,5 +1,7 @@
 import SwiftUI
 import Foundation
+import IOKit
+import IOKit.storage
 
 enum CardState: Equatable {
     case ready, erasing, success, failed(String)
@@ -18,6 +20,7 @@ struct SDCard: Identifiable, Equatable {
 
     var sizeText: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
     var portLabel: String { "\(hubNumber).\(cardNumber)" }
+    var slotIndex: Int { hubNumber > 0 && cardNumber > 0 ? ((hubNumber - 1) * 16 + cardNumber) : 0 }
 }
 
 enum FormatChoice: String, CaseIterable, Identifiable {
@@ -34,19 +37,49 @@ final class CardStore: ObservableObject {
     @Published var activeJobs = 0
     @Published var eventLog: [String] = []
     @Published var scanError: String?
+    @Published var automaticMode = false
+    @Published var calibrationMode = false
+    @Published var calibrationMessage = ""
+    @Published var calibrationLocked = false
     private let worker = DiskWorker()
+    private var completedSlots: Set<Int> = []
+    private var failedSlots: Set<Int> = []
+    private var runningSlots: Set<Int> = []
+    private var sessionSlotMap: [String: Int] = [:]
+    private var slotHardwarePaths: [Int: String] = [:]
+    private var previousPresentKeys: Set<String> = []
+    private var vacantSlots: Set<Int> = []
+    private var automaticFormat: FormatChoice = .exfat
+    private var automaticName = "SDCARD"
 
     var selectedCount: Int { cards.filter(\.selected).count }
     var isBusy: Bool { activeJobs > 0 }
 
     func refresh() async {
-        guard !isBusy else { return }
+        guard !scanning else { return }
         scanning = true
         let old = Dictionary(uniqueKeysWithValues: cards.map { ($0.id, $0) })
         do {
             var found = try await worker.scan()
             assignPortNumbers(to: &found)
-            for i in found.indices { found[i].selected = old[found[i].id]?.selected ?? false }
+            let presentSlots = Set(found.map(\.slotIndex).filter { $0 > 0 })
+            completedSlots.formIntersection(presentSlots)
+            failedSlots.formIntersection(presentSlots)
+            for i in found.indices {
+                found[i].selected = old[found[i].id]?.selected ?? false
+                if let previous = old[found[i].id], previous.name == found[i].name {
+                    found[i].state = previous.state
+                }
+                let slot = found[i].slotIndex
+                if runningSlots.contains(slot) { found[i].state = .erasing }
+                else if completedSlots.contains(slot) { found[i].state = .success }
+                else if failedSlots.contains(slot) {
+                    let message = old[found[i].id].flatMap {
+                        if case .failed(let text) = $0.state { return text }; return nil
+                    } ?? "Formatting failed"
+                    found[i].state = .failed(message)
+                }
+            }
             cards = found
             scanError = nil
             log("Detected \(found.count) external physical disk(s).")
@@ -55,6 +88,145 @@ final class CardStore: ObservableObject {
             log("Scan failed: \(error.localizedDescription)")
         }
         scanning = false
+    }
+
+    func startAutomatic(format: FormatChoice, volumeName: String) {
+        guard calibrationLocked, !sessionSlotMap.isEmpty else {
+            calibrationMessage = "Finish calibration before starting Automatic Mode."
+            log("Automatic mode blocked: calibration is not finished.")
+            return
+        }
+        automaticFormat = format
+        automaticName = exactName(volumeName)
+        automaticMode = true
+        log("Automatic mode armed. Newly detected mapped cards will be erased.")
+    }
+
+    func startCalibration() {
+        guard !calibrationLocked else {
+            calibrationMessage = "Calibration is locked. Reset Calibration to make changes."
+            log("Calibration change blocked because the saved mapping is locked.")
+            return
+        }
+        stopAutomatic()
+        calibrationMode = true
+        calibrationMessage = "Insert the card in physical port 1.1, wait for detection, then click Lock This Card."
+    }
+
+    func finishCalibration() {
+        guard !sessionSlotMap.isEmpty else {
+            calibrationMessage = "Lock at least one card before finishing calibration."
+            return
+        }
+        calibrationMode = false
+        calibrationLocked = true
+        calibrationMessage = "Calibration locked for this app session."
+        log("Port calibration locked for this session with \(sessionSlotMap.count) slots.")
+    }
+
+    func resetCalibration() {
+        sessionSlotMap.removeAll()
+        slotHardwarePaths.removeAll()
+        previousPresentKeys.removeAll()
+        vacantSlots.removeAll()
+        completedSlots.removeAll()
+        failedSlots.removeAll()
+        calibrationLocked = false
+        calibrationMode = true
+        for index in cards.indices { cards[index].hubNumber = 0; cards[index].cardNumber = 0 }
+        calibrationMessage = "Mapping cleared. Insert one card and assign it to a slot."
+        log("All calibrated port mappings were cleared.")
+    }
+
+    func lockNextDetectedCard() {
+        guard calibrationMode else { return }
+        let unmapped = cards.indices.filter { cards[$0].hubNumber == 0 || cards[$0].cardNumber == 0 }
+        guard unmapped.count == 1, let index = unmapped.first else {
+            calibrationMessage = unmapped.isEmpty
+                ? "No unassigned card detected. Insert one card and click Refresh."
+                : "\(unmapped.count) unassigned cards detected. Leave only one unassigned card inserted."
+            return
+        }
+        let key = sessionIdentity(for: cards[index])
+        if sessionSlotMap[key] != nil {
+            calibrationMessage = "This reader is already locked. Insert the next physical reader card."
+            return
+        }
+        guard let slot = (1...64).first(where: { !Set(sessionSlotMap.values).contains($0) }) else {
+            calibrationMessage = "All 64 ports are already calibrated."
+            return
+        }
+        sessionSlotMap[key] = slot
+        slotHardwarePaths[slot] = cards[index].hardwarePath
+        cards[index].hubNumber = ((slot - 1) / 16) + 1
+        cards[index].cardNumber = ((slot - 1) % 16) + 1
+        let next = slot + 1
+        calibrationMessage = next <= 64
+            ? "Locked \(cards[index].portLabel). Insert the card in physical port \(slotLabel(next)), then click Lock This Card."
+            : "All 64 ports locked. Click Finish Calibration."
+        log("Locked \(cards[index].id) to port \(cards[index].portLabel).")
+    }
+
+    private func slotLabel(_ slot: Int) -> String {
+        "\(((slot - 1) / 16) + 1).\(((slot - 1) % 16) + 1)"
+    }
+
+    func stopAutomatic() {
+        automaticMode = false
+        log("Automatic mode stopped.")
+    }
+
+    func automaticTick() async {
+        guard automaticMode else { return }
+        await refresh()
+        guard automaticMode else { return }
+        let pending = cards.filter {
+            $0.hubNumber > 0 && $0.cardNumber > 0
+                && !completedSlots.contains($0.slotIndex)
+                && !failedSlots.contains($0.slotIndex)
+                && !runningSlots.contains($0.slotIndex)
+                && $0.state == .ready
+        }
+        guard !pending.isEmpty else { return }
+        for card in pending { launchAutomaticErase(card) }
+    }
+
+    private func launchAutomaticErase(_ card: SDCard) {
+        let slot = card.slotIndex
+        guard slot > 0, !runningSlots.contains(slot) else { return }
+        runningSlots.insert(slot)
+        activeJobs += 1
+        if let index = cards.firstIndex(where: { $0.id == card.id }) { cards[index].state = .erasing }
+        let formatName = automaticFormat.diskutilName
+        let volumeLabel = exactName(automaticName)
+        log("Port \(card.portLabel) started formatting.")
+        Task { [worker] in
+            let result: Result<Void, Error>
+            do {
+                try await worker.erase(disk: card.id, format: formatName, label: volumeLabel)
+                result = .success(())
+            } catch { result = .failure(error) }
+
+            runningSlots.remove(slot)
+            activeJobs = max(0, activeJobs - 1)
+            switch result {
+            case .success:
+                completedSlots.insert(slot)
+                failedSlots.remove(slot)
+                if let index = cards.firstIndex(where: { $0.slotIndex == slot }) {
+                    cards[index].state = .success
+                    cards[index].name = volumeLabel
+                }
+                log("Port \(card.portLabel) (\(card.id)) completed.")
+            case .failure(let error):
+                failedSlots.insert(slot)
+                completedSlots.remove(slot)
+                if let index = cards.firstIndex(where: { $0.slotIndex == slot }) {
+                    cards[index].state = .failed(error.localizedDescription)
+                }
+                log("Port \(card.portLabel) (\(card.id)) failed: \(error.localizedDescription)")
+            }
+        }
     }
 
     func eraseSelected(format: FormatChoice, volumeName: String) async {
@@ -79,10 +251,14 @@ final class CardStore: ObservableObject {
                     cards[idx].state = .success; cards[idx].selected = false
                     let assigned = targets.first(where: { $0.disk == id })?.name ?? "SDCARD"
                     cards[idx].name = assigned
+                    completedSlots.insert(cards[idx].slotIndex)
+                    failedSlots.remove(cards[idx].slotIndex)
                     let port = targets.first(where: { $0.disk == id })?.port ?? "?.?"
                     log("Port \(port) (\(id)) erased and renamed \(assigned).")
                 case .failure(let error):
                     cards[idx].state = .failed(error.localizedDescription)
+                    failedSlots.insert(cards[idx].slotIndex)
+                    completedSlots.remove(cards[idx].slotIndex)
                     let port = targets.first(where: { $0.disk == id })?.port ?? "?.?"
                     log("Port \(port) (\(id)) failed: \(error.localizedDescription)")
                 }
@@ -96,30 +272,82 @@ final class CardStore: ObservableObject {
     }
 
     private func assignPortNumbers(to cards: inout [SDCard]) {
-        let key = "SDCardHubMapV2"
-        var mapping = UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]
-        var used = Set(mapping.values)
         cards.sort { $0.hardwarePath.localizedStandardCompare($1.hardwarePath) == .orderedAscending }
-        let paths = Array(Set(cards.map(\.hardwarePath)).sorted())
-        for path in paths where mapping[path] == nil {
-            let next = (1...4).first { !used.contains($0) } ?? ((used.max() ?? 0) + 1)
-            mapping[path] = next
-            used.insert(next)
-        }
-        for path in paths {
-            let hub = mapping[path] ?? 0
-            let indices = cards.indices.filter { cards[$0].hardwarePath == path }.sorted {
-                cards[$0].id.localizedStandardCompare(cards[$1].id) == .orderedAscending
+        let presentKeys = Set(cards.map { sessionIdentity(for: $0) })
+        if calibrationLocked {
+            let disappeared = previousPresentKeys.subtracting(presentKeys)
+            for key in disappeared {
+                guard let slot = sessionSlotMap[key] else { continue }
+                if runningSlots.contains(slot) { continue }
+                vacantSlots.insert(slot)
+                completedSlots.remove(slot)
+                failedSlots.remove(slot)
+                log("Port \(slotLabel(slot)) is now empty.")
             }
-            for (offset, index) in indices.enumerated() {
-                cards[index].hubNumber = hub
-                cards[index].cardNumber = offset + 1
+
+            for card in cards {
+                if let slot = sessionSlotMap[sessionIdentity(for: card)] {
+                    vacantSlots.remove(slot)
+                }
+            }
+
+            var newIndices = cards.indices.filter { sessionSlotMap[sessionIdentity(for: cards[$0])] == nil }
+            let missingRunning = sessionSlotMap.filter { !presentKeys.contains($0.key) && runningSlots.contains($0.value) }
+            if newIndices.count == 1, missingRunning.count == 1,
+               let index = newIndices.first, let old = missingRunning.first,
+               slotHardwarePaths[old.value] == cards[index].hardwarePath {
+                sessionSlotMap.removeValue(forKey: old.key)
+                sessionSlotMap[sessionIdentity(for: cards[index])] = old.value
+                newIndices.removeAll()
+            }
+
+            if newIndices.count == 1, vacantSlots.count == 1,
+               let index = newIndices.first, let slot = vacantSlots.first,
+               slotHardwarePaths[slot] == cards[index].hardwarePath {
+                sessionSlotMap[sessionIdentity(for: cards[index])] = slot
+                vacantSlots.remove(slot)
+                log("Replacement disk \(cards[index].id) reclaimed port \(slotLabel(slot)).")
             }
         }
-        UserDefaults.standard.set(mapping, forKey: key)
+
+        for index in cards.indices {
+            let identity = sessionIdentity(for: cards[index])
+            if let fixedSlot = sessionSlotMap[identity], (1...64).contains(fixedSlot) {
+                cards[index].hubNumber = ((fixedSlot - 1) / 16) + 1
+                cards[index].cardNumber = ((fixedSlot - 1) % 16) + 1
+            } else {
+                cards[index].hubNumber = 0
+                cards[index].cardNumber = 0
+            }
+        }
         cards.sort {
             ($0.hubNumber, $0.cardNumber) < ($1.hubNumber, $1.cardNumber)
         }
+        previousPresentKeys = presentKeys
+    }
+
+    func assignAmbiguousReplacement(to slot: Int) {
+        guard automaticMode, vacantSlots.contains(slot) else { return }
+        let unmapped = cards.indices.filter { cards[$0].slotIndex == 0 }
+        guard unmapped.count == 1, let index = unmapped.first else {
+            log("Cannot assign replacement: \(unmapped.count) unassigned cards are present.")
+            return
+        }
+        guard slotHardwarePaths[slot] == cards[index].hardwarePath else {
+            log("Replacement reader does not match port \(slotLabel(slot)).")
+            return
+        }
+        sessionSlotMap[sessionIdentity(for: cards[index])] = slot
+        vacantSlots.remove(slot)
+        completedSlots.remove(slot)
+        cards[index].hubNumber = ((slot - 1) / 16) + 1
+        cards[index].cardNumber = ((slot - 1) % 16) + 1
+        cards[index].state = .ready
+        log("Replacement manually assigned to port \(slotLabel(slot)).")
+    }
+
+    private func sessionIdentity(for card: SDCard) -> String {
+        card.hardwarePath
     }
 
     private func log(_ text: String) {
@@ -138,7 +366,7 @@ struct DiskWorker: Sendable {
     }
 
     func scan() async throws -> [SDCard] {
-        let data = try run(["list", "-plist"])
+        let data = try run(["list", "-plist"], timeout: 20)
         let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         let names = plist?["WholeDisks"] as? [String] ?? []
         let diskEntries = plist?["AllDisksAndPartitions"] as? [[String: Any]] ?? []
@@ -150,12 +378,48 @@ struct DiskWorker: Sendable {
             let media = volume ?? info["VolumeName"] as? String ?? info["MediaName"] as? String ?? "Untitled SD Card"
             let size = (info["TotalSize"] as? NSNumber)?.int64Value ?? 0
             let bus = info["BusProtocol"] as? String ?? "External"
-            let path = info["DeviceTreePath"] as? String
-                ?? info["IORegistryEntryPath"] as? String
-                ?? "unmapped:\(name)"
+            let treePath = info["IORegistryEntryPath"] as? String
+                ?? info["DeviceTreePath"] as? String
+                ?? "unmapped"
+            let location = info["DeviceLocation"] as? String ?? ""
+            let registryName = info["IORegistryEntryName"] as? String ?? ""
+            let serial = info["USBSerialNumber"] as? String
+                ?? info["SerialNumber"] as? String
+                ?? info["DeviceSerialNumber"] as? String
+                ?? ""
+            let usbLocation = usbLocationID(for: name) ?? "unknown-usb-location"
+            let path = [treePath, location, registryName, serial, usbLocation].joined(separator: "|")
             result.append(SDCard(id: name, hardwarePath: path, name: media, size: size, connection: bus))
         }
         return result.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+    }
+
+    private func usbLocationID(for disk: String) -> String? {
+        let matching = disk.withCString { pointer in
+            IOBSDNameMatching(kIOMainPortDefault, 0, pointer)
+        }
+        guard let matching else { return nil }
+        var entry = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard entry != 0 else { return nil }
+
+        while entry != 0 {
+            if let property = IORegistryEntryCreateCFProperty(
+                entry,
+                "locationID" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? NSNumber {
+                IOObjectRelease(entry)
+                return String(format: "usb-location:%08X", property.uint32Value)
+            }
+
+            var parent: io_registry_entry_t = 0
+            let status = IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent)
+            IOObjectRelease(entry)
+            guard status == KERN_SUCCESS else { return nil }
+            entry = parent
+        }
+        return nil
     }
 
     private func preferredVolumeName(in value: Any) -> String? {
@@ -181,11 +445,11 @@ struct DiskWorker: Sendable {
     func erase(disk: String, format: String, label: String) async throws {
         let current = try info(disk)
         guard isSafe(current) else { throw DiskError.unsafe(disk) }
-        _ = try run(["eraseDisk", format, sanitizedLabel(label), "GPT", "/dev/\(disk)"])
+        _ = try run(["eraseDisk", format, sanitizedLabel(label), "GPT", "/dev/\(disk)"], timeout: 300)
     }
 
     private func info(_ disk: String) throws -> [String: Any] {
-        let data = try run(["info", "-plist", "/dev/\(disk)"])
+        let data = try run(["info", "-plist", "/dev/\(disk)"], timeout: 20)
         return try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] ?? [:]
     }
 
@@ -205,13 +469,20 @@ struct DiskWorker: Sendable {
         return String(clean.prefix(11)).isEmpty ? "SDCARD" : String(clean.prefix(11))
     }
 
-    private func run(_ arguments: [String]) throws -> Data {
+    private func run(_ arguments: [String], timeout: TimeInterval) throws -> Data {
         let process = Process()
         let out = Pipe(), err = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         process.arguments = arguments
         process.standardOutput = out; process.standardError = err
-        try process.run(); process.waitUntilExit()
+        try process.run()
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+            throw DiskError.command("diskutil timed out after \(Int(timeout)) seconds")
+        }
         let output = out.fileHandleForReading.readDataToEndOfFile()
         if process.terminationStatus != 0 {
             let message = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "diskutil failed"
@@ -225,7 +496,8 @@ struct ContentView: View {
     @StateObject private var store = CardStore()
     @State private var format = FormatChoice.exfat
     @State private var volumeName = "SDCARD"
-    @State private var confirming = false
+    @State private var confirmingAutomatic = false
+    @State private var confirmingReset = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -238,63 +510,112 @@ struct ContentView: View {
                 Picker("Format", selection: $format) { ForEach(FormatChoice.allCases) { Text($0.rawValue).tag($0) } }.frame(width: 170)
                 TextField("New card name", text: $volumeName).textFieldStyle(.roundedBorder).frame(width: 150)
                 Button("Refresh") { Task { await store.refresh() } }.disabled(store.scanning || store.isBusy)
+                if store.calibrationMode {
+                    Button("Lock This Card") { store.lockNextDetectedCard() }
+                    Button("Finish Calibration") { store.finishCalibration() }
+                    Button("Reset Mapping", role: .destructive) { confirmingReset = true }
+                } else if store.automaticMode {
+                    Button("Stop Automatic", role: .destructive) { store.stopAutomatic() }
+                } else {
+                    if store.calibrationLocked {
+                        Label("Calibration Locked", systemImage: "lock.fill").foregroundStyle(.green)
+                        Button("Reset Calibration…", role: .destructive) { confirmingReset = true }
+                    } else {
+                        Button("Calibrate Ports") { store.startCalibration() }
+                    }
+                    Button("Start Automatic…") { confirmingAutomatic = true }
+                }
             }.padding()
             Divider()
-            if store.cards.isEmpty && !store.scanning {
-                VStack(spacing: 12) {
-                    Image(systemName: "sdcard").font(.system(size: 48)).foregroundStyle(.secondary)
-                    Text("No SD Cards Detected").font(.title2.bold())
-                    if let error = store.scanError {
-                        Text("Scan error: \(error)").foregroundStyle(.red).multilineTextAlignment(.center).textSelection(.enabled)
-                    } else {
-                        Text("Insert cards into the USB hubs, then click Refresh.").foregroundStyle(.secondary)
-                    }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Table($store.cards) {
-                    TableColumn("Erase") { $card in Toggle("", isOn: $card.selected).labelsHidden().disabled(store.isBusy) }.width(45)
-                    TableColumn("Hub.Card") { $card in
-                        Text(card.portLabel).font(.headline.monospacedDigit())
-                    }.width(70)
-                    TableColumn("Disk") { $card in Text(card.id).monospaced() }.width(70)
-                    TableColumn("SD Card Name") { $card in
-                        Label(card.name, systemImage: "sdcard").fontWeight(.medium)
-                    }
-                    TableColumn("Size") { $card in Text(card.sizeText) }.width(100)
-                    TableColumn("Bus") { $card in Text(card.connection) }.width(80)
-                    TableColumn("Status") { $card in statusView(card.state) }.width(170)
-                }
-            }
+            slotBoard
             Divider()
             HStack {
-                Text("\(store.cards.count) detected • \(store.selectedCount) selected")
+                Text("\(store.cards.count) of 64 detected")
+                let unmappedCount = store.cards.filter { $0.hubNumber == 0 }.count
+                if unmappedCount > 0 { Text("• \(unmappedCount) unassigned").foregroundStyle(.orange) }
                 if store.isBusy { ProgressView().controlSize(.small); Text("\(store.activeJobs) remaining") }
+                if let error = store.scanError { Text("Scan error: \(error)").foregroundStyle(.red).lineLimit(1) }
                 Spacer()
-                Button("Select All") { for i in store.cards.indices { store.cards[i].selected = true } }.disabled(store.isBusy || store.cards.isEmpty)
-                Button("Erase Selected…", role: .destructive) { confirming = true }.disabled(store.isBusy || store.selectedCount == 0)
+                Text(store.calibrationMode ? store.calibrationMessage : (store.eventLog.first ?? "Insert cards, then start Automatic Mode."))
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
             }.padding()
-            DisclosureGroup("Activity Log") {
-                ScrollView { Text(store.eventLog.joined(separator: "\n")).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6) }.frame(height: 90)
-            }.padding([.horizontal, .bottom])
         }
-        .frame(minWidth: 850, minHeight: 560)
-        .task { await store.refresh() }
-        .confirmationDialog("Erase \(store.selectedCount) SD card(s)?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Erase, Format and Rename", role: .destructive) {
-                Task { await store.eraseSelected(format: format, volumeName: volumeName) }
+        .frame(minWidth: 1100, minHeight: 500)
+        .task {
+            await store.refresh()
+            while !Task.isCancelled {
+                if store.automaticMode { await store.automaticTick() }
+                else if store.calibrationMode { await store.refresh() }
+                let delay: UInt64 = (store.calibrationMode || store.automaticMode) ? 1_000_000_000 : 3_000_000_000
+                try? await Task.sleep(nanoseconds: delay)
+            }
+        }
+        .confirmationDialog("Start Automatic Formatting?", isPresented: $confirmingAutomatic, titleVisibility: .visible) {
+            Button("Start Automatic Mode", role: .destructive) {
+                store.startAutomatic(format: format, volumeName: volumeName)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("All data will be permanently removed. Every selected card will be named “\(volumeName)”. This cannot be undone.")
+            Text("Every currently detected and newly inserted mapped external disk will be erased automatically. Disconnect all non-SD external drives first.")
+        }
+        .confirmationDialog("Reset All Port Calibration?", isPresented: $confirmingReset, titleVisibility: .visible) {
+            Button("Reset Calibration", role: .destructive) { store.resetCalibration() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("All Hub.Card assignments for this app session will be deleted. Calibration will restart from 1.1.")
         }
     }
 
-    @ViewBuilder private func statusView(_ state: CardState) -> some View {
+    private var slotBoard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("64 Fixed Slots").font(.headline)
+                Spacer()
+                Circle().fill(.orange).frame(width: 9, height: 9); Text("Detected / Formatting").font(.caption)
+                Circle().fill(.green).frame(width: 9, height: 9); Text("Complete").font(.caption)
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 16), spacing: 5) {
+                ForEach(1...64, id: \.self) { slot in
+                    let hub = ((slot - 1) / 16) + 1
+                    let card = ((slot - 1) % 16) + 1
+                    let item = store.cards.first { $0.hubNumber == hub && $0.cardNumber == card }
+                    VStack(spacing: 3) {
+                        Text("\(hub).\(card)").font(.headline.monospacedDigit())
+                        Text(item?.name ?? "No card")
+                            .font(.caption2).lineLimit(1).truncationMode(.middle)
+                        Text(statusText(item?.state))
+                            .font(.system(size: 9, weight: .medium)).lineLimit(1)
+                    }
+                        .frame(maxWidth: .infinity, minHeight: 62, maxHeight: .infinity)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(slotColor(item?.state)))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(.secondary.opacity(0.35)))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if store.automaticMode && item == nil {
+                                store.assignAmbiguousReplacement(to: slot)
+                            }
+                        }
+                }
+            }
+        }.padding().frame(maxHeight: .infinity)
+    }
+
+    private func slotColor(_ state: CardState?) -> Color {
+        guard let state else { return .clear }
         switch state {
-        case .ready: Label("Ready", systemImage: "circle").foregroundStyle(.secondary)
-        case .erasing: HStack { ProgressView().controlSize(.small); Text("Formatting…") }
-        case .success: Label("Complete", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        case .failed(let message): Label("Failed", systemImage: "xmark.circle.fill").foregroundStyle(.red).help(message)
+        case .success: return .green.opacity(0.75)
+        case .failed: return .red.opacity(0.7)
+        case .ready, .erasing: return .orange.opacity(0.75)
+        }
+    }
+
+    private func statusText(_ state: CardState?) -> String {
+        guard let state else { return "Empty" }
+        switch state {
+        case .ready: return "Detected"
+        case .erasing: return "Formatting"
+        case .success: return "Complete"
+        case .failed: return "Failed"
         }
     }
 }
